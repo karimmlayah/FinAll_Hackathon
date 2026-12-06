@@ -1,0 +1,73 @@
+--- a/backend/services/price_extractor.py
++++ b/backend/services/price_extractor.py
+@@ -383,6 +383,11 @@
+         )
+         return []
+ 
++    except Exception as exc:
++        reason = "provider_rate_limited" if "429" in str(exc) or "cooldown" in str(exc) else type(exc).__name__
++        warnings.append(f"extraction.{reason}")
++        return []
++
+ 
+ async def extract_offers_hybrid(
+     equipment: ConfirmedEquipmentInput,
+--- a/backend/services/text_extraction_router.py
++++ b/backend/services/text_extraction_router.py
+@@ -98,10 +98,7 @@
+         if self._groq_available(settings):
+             order.append("groq")
+         if not order:
+-            if settings.has_gemini_key():
+-                order.append("gemini")
+-            if settings.has_groq_key():
+-                order.append("groq")
++            raise RuntimeError("text_provider_cooldown")
+ 
+         last_exc: Optional[Exception] = None
+         for prov in order:
+--- a/backend/services/category_validator.py
++++ b/backend/services/category_validator.py
+@@ -485,6 +485,8 @@
+                     },
+                 },
+             )
++        if resp.status_code != 200:
++            return {o.offer_id: {"reason": f"gemini_review_http_{resp.status_code}"} for o in candidate_offers}
+         if resp.status_code == 200:
+             cands = resp.json().get("candidates") or []
+             txt = "".join(
+--- a/backend/services/market_search.py
++++ b/backend/services/market_search.py
+@@ -276,6 +276,7 @@
+         llm += l
+         extraction_provider = provider or extraction_provider
+         warnings.extend(notes)
++        entry['extraction_warnings'] = notes
+         by_url = {r.url: r for r in products}
+         grounded, ungrounded = [], []
+         for offer in candidates:
+@@ -300,6 +301,7 @@
+                 o.source_country = o.source_country or "TN"
+                 local_or_foreign.append(o)
+         good, bad = await _apply_semantic_review(comparison_equipment, local_or_foreign, bad, settings)
++        entry["semantic_review_error"] = any((o.rejection_reason or "").startswith(("gemini_review_http_", "semantic_review_unavailable")) for o in bad)
+         rejected.extend(bad)
+         accepted.extend(good)
+         sellers = {urlsplit(o.url).hostname for o in accepted if o.condition == "used" and o.source_country == "TN"}
+@@ -333,6 +335,7 @@
+             reasons.append("catalogue_only")
+         elif seen and not (accepted or rejected):
+             reasons.append("no_observed_product_price")
++        reasons.extend(warnings)
+         reasons.extend(o.rejection_reason for o in rejected if o.rejection_reason)
+         reasons.extend(f"reference_only.{o.condition}" for o in accepted)
+         trace.append({"level": 6, "status": "no_documented_used_value_adjustment"})
+--- a/backend/benchmarks/workshop.py
++++ b/backend/benchmarks/workshop.py
+@@ -101,4 +101,4 @@
+     parser.add_argument("--settings-file")
+     parser.add_argument("--history-db")
+     args = parser.parse_args()
+-    asyncio.run(run(Settings(_env_file=args.settings_file), args.history_db))
++    asyncio.run(run(Settings(_env_file=args.settings_file) if args.settings_file else Settings(), args.history_db))

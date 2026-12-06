@@ -1,0 +1,1 @@
+# Market search source adapters
